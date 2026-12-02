@@ -1,0 +1,44 @@
+{
+  "minute": "2026-12-02T10:00",
+  "page_size": 2,
+  "shards": {
+    "A": {
+      "label": "机房 A",
+      "versions": {
+        "v1": [
+          {"service": "s1", "bytes": 100},
+          {"service": "s2", "bytes": 80},
+          {"service": "s3", "bytes": 30},
+          {"service": "s4", "bytes": 5}
+        ],
+        "v2": [
+          {"service": "s1", "bytes": 90},
+          {"service": "s2", "bytes": 70},
+          {"service": "s4", "bytes": 30},
+          {"service": "s3", "bytes": 20}
+        ],
+        "vfail": {"error": "模拟分片 A 读取失败（vfail 版本）"}
+      }
+    },
+    "B": {
+      "label": "机房 B",
+      "versions": {
+        "v1": [
+          {"service": "s2", "bytes": 50},
+          {"service": "s4", "bytes": 2},
+          {"service": "s1", "bytes": 2},
+          {"service": "s5", "bytes": 1},
+          {"service": "s6", "bytes": 1}
+        ],
+        "v2": [
+          {"service": "s4", "bytes": 50},
+          {"service": "s2", "bytes": 40},
+          {"service": "s1", "bytes": 20},
+          {"service": "s5", "bytes": 1},
+          {"service": "s6", "bytes": 1}
+        ],
+        "vfail": {"error": "模拟分片 B 读取失败（vfail 版本）"}
+      }
+    }
+  }
+}

@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>机房出口流量 · 分片 Top-K 查询</title>
+<style>
+  :root { --line:#d9dee7; --blue:#2563eb; --red:#dc2626; --green:#15803d; --bg:#f5f7fb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+         background:var(--bg); color:#1f2937; }
+  header { background:#111827; color:#fff; padding:14px 24px; }
+  header h1 { margin:0; font-size:18px; }
+  header .meta { font-size:13px; opacity:.8; margin-top:4px; }
+  main { max-width:1080px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  .row { display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+  label { font-size:13px; color:#374151; }
+  select, input[type=number] { padding:6px 8px; border:1px solid var(--line);
+         border-radius:6px; font-size:14px; background:#fff; }
+  button { padding:7px 16px; border:0; border-radius:6px; font-size:14px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .primary { background:var(--blue); color:#fff; }
+  .plain { background:#e5e7eb; color:#111827; }
+  .warn { background:#f59e0b; color:#111827; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  @media (max-width:760px){ .grid2 { grid-template-columns:1fr; } }
+  .stat { border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .stat h3 { margin:0 0 8px; font-size:14px; }
+  .stat dl { margin:0; display:grid; grid-template-columns:auto 1fr; gap:4px 10px; font-size:13px; }
+  .stat dt { color:#6b7280; } .stat dd { margin:0; font-variant-numeric:tabular-nums; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:left;
+           font-variant-numeric:tabular-nums; }
+  th { color:#6b7280; font-weight:600; }
+  .miss { color:#9ca3af; }
+  .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; }
+  .b-running { background:#dbeafe; color:#1d4ed8; }
+  .b-paused  { background:#fef3c7; color:#92400e; }
+  .b-done    { background:#dcfce7; color:#166534; }
+  .b-error   { background:#fee2e2; color:#991b1b; }
+  .b-scan    { background:#e0e7ff; color:#3730a3; }
+  .b-final   { background:#f3e8ff; color:#6b21a8; }
+  #errorbox { display:none; background:#fef2f2; border:1px solid #fecaca; color:var(--red);
+              padding:10px 14px; border-radius:8px; font-size:14px; }
+  #toast { display:none; position:fixed; right:20px; bottom:20px; background:#111827; color:#fff;
+           padding:10px 16px; border-radius:8px; font-size:13px; max-width:380px; }
+  #logs { max-height:220px; overflow:auto; font-family:ui-monospace,Menlo,Consolas,monospace;
+          font-size:12px; background:#0f172a; color:#cbd5e1; border-radius:8px; padding:10px;
+          white-space:pre-wrap; }
+  .rank1 { font-weight:700; }
+  .hint { font-size:12px; color:#6b7280; margin-top:6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>机房出口流量 · 双分片全局 Top-K 查询</h1>
+  <div class="meta">数据分钟：<span id="minute">加载中…</span> ｜ 分页大小：<span id="pagesize">-</span> 行/页（按字节降序）</div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>1. 选择分片版本并开查</h2>
+    <div class="row" id="versionRow"></div>
+    <div class="row" style="margin-top:12px">
+      <label>K = <input type="number" id="k" min="1" step="1" value="3" style="width:90px" /></label>
+      <button class="primary" id="btnStart">开查（新一轮）</button>
+      <button class="warn" id="btnPause" disabled>暂停</button>
+      <button class="plain" id="btnResume" disabled>继续</button>
+      <button class="plain" id="btnStep" disabled>单步（暂停时）</button>
+    </div>
+    <div class="hint">规则：按两个分片字节之和取全局前 K，缺项算 0；同分按服务名升序。
+      本轮沿用开查时锁定的版本；暂停时可换版，下一轮才读新版。</div>
+  </section>
+
+  <div id="errorbox"></div>
+
+  <section class="card">
+    <h2>2. 查询状态</h2>
+    <div class="row">
+      <span>状态：<span class="badge b-paused" id="phaseBadge">未开查</span></span>
+      <span>阶段：<span class="badge b-scan" id="stageBadge">-</span></span>
+      <span>动作轮次：<b id="turn">0</b></span>
+      <span>未见服务总量上界（阈值）：<b id="threshold">-</b></span>
+    </div>
+    <div class="grid2" style="margin-top:12px" id="stats"></div>
+  </section>
+
+  <section class="card">
+    <h2>3. 最终榜单（查清名次与总量即停读）</h2>
+    <table><thead><tr><th>名次</th><th>服务</th><th>总字节</th><th id="thA">分片 A</th><th id="thB">分片 B</th></tr></thead>
+      <tbody id="topk"><tr><td colspan="5" class="miss">尚未出榜</td></tr></tbody></table>
+  </section>
+
+  <section class="card">
+    <h2>4. 当前候选（实时）</h2>
+    <table><thead><tr><th>服务</th><th>当前合计</th><th id="thA2">A 值</th><th id="thB2">B 值</th><th>完整性</th></tr></thead>
+      <tbody id="candidates"><tr><td colspan="5" class="miss">暂无候选</td></tr></tbody></table>
+  </section>
+
+  <section class="card">
+    <h2>5. 执行轨迹（最新在上）</h2>
+    <div id="logs">尚未开查。</div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let pollTimer = null, toastTimer = null;
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.style.display = "none"), 4000);
+}
+
+async function api(path, body) {
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+  return data;
+}
+
+async function loadMeta() {
+  const meta = await (await fetch("/api/meta")).json();
+  $("minute").textContent = meta.minute;
+  $("pagesize").textContent = meta.page_size;
+  $("versionRow").innerHTML = "";
+  meta.shards.forEach((s) => {
+    const wrap = document.createElement("label");
+    wrap.style.display = "flex"; wrap.style.alignItems = "center"; wrap.style.gap = "6px";
+    wrap.textContent = s.label + " 版本：";
+    const sel = document.createElement("select");
+    sel.dataset.shard = s.id;
+    s.versions.forEach((v) => {
+      const opt = document.createElement("option");
+      opt.value = v; opt.textContent = v;
+      if (v === s.selected) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.addEventListener("change", async () => {
+      try {
+        const r = await api("/api/version", { shard_id: s.id, version: sel.value });
+        toast(r.note || "已选择新版本，下一轮开查生效");
+      } catch (e) { toast(e.message); loadMeta(); }
+    });
+    wrap.appendChild(sel);
+    $("versionRow").appendChild(wrap);
+  });
+  $("thA").textContent = meta.shards[0].label + " 字节";
+  $("thB").textContent = meta.shards[1].label + " 字节";
+  $("thA2").textContent = meta.shards[0].label;
+  $("thB2").textContent = meta.shards[1].label;
+}
+
+function badge(id, text, cls) {
+  const el = $(id); el.textContent = text;
+  el.className = "badge " + cls;
+}
+
+function render(payload) {
+  const sess = payload.session;
+  const box = $("errorbox");
+  if (!sess) {
+    box.style.display = "none";
+    badge("phaseBadge", "未开查", "b-paused");
+    badge("stageBadge", "-", "b-scan");
+    $("turn").textContent = "0"; $("threshold").textContent = "-";
+    $("stats").innerHTML = "";
+    return;
+  }
+  box.style.display = sess.status === "error" ? "block" : "none";
+  box.textContent = sess.error ? ("本轮报错：" + sess.error) : "";
+
+  const statusCls = { running: "b-running", paused: "b-paused", done: "b-done", error: "b-error" }[sess.status];
+  badge("phaseBadge", { running: "查询中", paused: "已暂停", done: "已出榜", error: "错误" }[sess.status], statusCls);
+  const stageCls = sess.phase === "finalizing" ? "b-final" : sess.phase === "done" ? "b-done" : "b-scan";
+  const stageText = { scanning: "分页扫描", finalizing: "点查补齐", done: "完成", error: "失败" }[sess.phase];
+  badge("stageBadge", stageText, stageCls);
+  $("turn").textContent = sess.turn;
+  $("threshold").textContent = sess.threshold === null ? "∞（尚未读页）" : sess.threshold;
+
+  $("stats").innerHTML = Object.entries(sess.stats).map(([sid, st]) => `
+    <div class="stat"><h3>分片 ${sid}（版本 ${sess.versions[sid]}）</h3>
+      <dl>
+        <dt>实读行数</dt><dd>${st.rows_read}</dd>
+        <dt>点查次数</dt><dd>${st.point_lookups}</dd>
+        <dt>下一页号</dt><dd>${st.next_page}</dd>
+        <dt>最近读到字节</dt><dd>${st.last_read === null ? "-" : st.last_read}</dd>
+        <dt>分片状态</dt><dd>${st.exhausted ? "已读完" : "未读完（可提前停止）"}</dd>
+      </dl></div>`).join("");
+
+  // 榜单
+  const topkBody = $("topk");
+  if (sess.topk.length) {
+    topkBody.innerHTML = sess.topk.map((r, i) => `
+      <tr class="${i === 0 ? "rank1" : ""}">
+        <td>${i + 1}</td><td>${r.service}</td><td>${r.total}</td>
+        <td>${r.parts[Object.keys(r.parts)[0]]}</td>
+        <td>${r.parts[Object.keys(r.parts)[1]]}</td>
+      </tr>`).join("");
+  } else {
+    topkBody.innerHTML = '<tr><td colspan="5" class="miss">尚未出榜</td></tr>';
+  }
+
+  // 候选
+  const candBody = $("candidates");
+  if (sess.candidates.length) {
+    candBody.innerHTML = sess.candidates.map((c) => {
+      const keys = Object.keys(c.parts);
+      const cell = (v) => v === 0 && c.complete ? "0" : (v === 0 ? '<span class="miss">缺(0)</span>' : v);
+      return `<tr><td>${c.service}</td><td>${c.total}</td>
+        <td>${cell(c.parts[keys[0]])}</td><td>${cell(c.parts[keys[1]])}</td>
+        <td>${c.complete ? "已齐" : '<span class="miss">待点查</span>'}</td></tr>`;
+    }).join("");
+  } else {
+    candBody.innerHTML = '<tr><td colspan="5" class="miss">暂无候选</td></tr>';
+  }
+
+  $("logs").textContent = sess.logs.slice().reverse().join("\n");
+
+  // 按钮可用性
+  const running = sess.status === "running";
+  const paused = sess.status === "paused";
+  $("btnPause").disabled = !running;
+  $("btnResume").disabled = !paused;
+  $("btnStep").disabled = !paused;
+}
+
+async function refresh() {
+  try { render(await (await fetch("/api/state")).json()); }
+  catch (e) { $("errorbox").style.display = "block"; $("errorbox").textContent = "状态拉取失败：" + e.message; }
+}
+
+$("btnStart").addEventListener("click", async () => {
+  const k = parseInt($("k").value, 10);
+  if (!Number.isInteger(k) || k <= 0) { toast("K 必须是正整数"); return; }
+  try { render(await api("/api/start", { k })); toast("新一轮查询已开始（版本已按当前选择锁定）"); }
+  catch (e) { toast(e.message); }
+});
+$("btnPause").addEventListener("click", async () => render(await api("/api/pause")));
+$("btnResume").addEventListener("click", async () => render(await api("/api/resume")));
+$("btnStep").addEventListener("click", async () => render(await api("/api/step")));
+
+loadMeta().then(refresh);
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

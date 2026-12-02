@@ -1,0 +1,11 @@
+services:
+  topk-web:
+    build: .
+    image: shard-topk-web:latest
+    container_name: shard-topk-web
+    ports:
+      - "8000:8000"
+    volumes:
+      # 数据/页面以只读方式挂入，便于换数据后重建容器
+      - ./app:/app/app:ro
+    restart: unless-stopped
