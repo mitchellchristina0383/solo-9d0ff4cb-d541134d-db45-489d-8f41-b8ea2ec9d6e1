@@ -71,7 +71,10 @@
       <button class="plain" id="btnStep" disabled>单步（暂停时）</button>
     </div>
     <div class="hint">规则：按两个分片字节之和取全局前 K，缺项算 0；同分按服务名升序。
-      本轮沿用开查时锁定的版本；暂停时可换版，下一轮才读新版。</div>
+      本轮沿用开查时锁定的版本；暂停时可换版，下一轮才读新版。<br />
+      暂停 / 继续 / 单步只对页面当前显示的轮次生效：暂停时在途读取会先完成，之后不再读新数据；
+      单步一次只推进一步，点继续才恢复自动读取。旧轮未读完也能直接开新轮，
+      迟到的旧轮结果不会盖掉新轮。vslow 为慢分片演示版本（每次读取有模拟延迟，见数据文件 latency_ms）。</div>
   </section>
 
   <div id="errorbox"></div>
@@ -80,6 +83,7 @@
     <h2>2. 查询状态</h2>
     <div class="row">
       <span>状态：<span class="badge b-paused" id="phaseBadge">未开查</span></span>
+      <span>轮次：<b id="roundNo">-</b></span>
       <span>阶段：<span class="badge b-scan" id="stageBadge">-</span></span>
       <span>动作轮次：<b id="turn">0</b></span>
       <span>未见服务总量上界（阈值）：<b id="threshold">-</b></span>
@@ -108,7 +112,10 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let pollTimer = null, toastTimer = null;
+let toastTimer = null;
+// 轮次守卫：bootId 识别服务器重启；maxRoundSeen 是页面渲染过的最大轮次，
+// 迟到的旧轮响应一律丢弃，不能盖掉新轮；displayRound 是页面当前显示的轮次。
+let bootId = null, maxRoundSeen = -1, displayRound = null;
 
 function toast(msg) {
   const t = $("toast");
@@ -124,7 +131,11 @@ async function api(path, body) {
     body: JSON.stringify(body || {}),
   });
   const data = await resp.json();
-  if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+  if (!resp.ok) {
+    const err = new Error(data.error || ("HTTP " + resp.status));
+    err.payload = data; // 409 等响应里附有服务器最新状态
+    throw err;
+  }
   return data;
 }
 
@@ -148,6 +159,7 @@ async function loadMeta() {
     sel.addEventListener("change", async () => {
       try {
         const r = await api("/api/version", { shard_id: s.id, version: sel.value });
+        render(r);
         toast(r.note || "已选择新版本，下一轮开查生效");
       } catch (e) { toast(e.message); loadMeta(); }
     });
@@ -166,12 +178,24 @@ function badge(id, text, cls) {
 }
 
 function render(payload) {
+  if (payload.boot_id && payload.boot_id !== bootId) {
+    // 服务器已重启：轮次计数从头再来，重置守卫
+    bootId = payload.boot_id; maxRoundSeen = -1;
+  }
   const sess = payload.session;
+  if (sess) {
+    if (sess.round < maxRoundSeen) return; // 迟到的旧轮响应，丢弃
+    maxRoundSeen = sess.round;
+    displayRound = sess.round;
+  } else {
+    displayRound = null;
+  }
   const box = $("errorbox");
   if (!sess) {
     box.style.display = "none";
     badge("phaseBadge", "未开查", "b-paused");
     badge("stageBadge", "-", "b-scan");
+    $("roundNo").textContent = "-";
     $("turn").textContent = "0"; $("threshold").textContent = "-";
     $("stats").innerHTML = "";
     return;
@@ -181,6 +205,7 @@ function render(payload) {
 
   const statusCls = { running: "b-running", paused: "b-paused", done: "b-done", error: "b-error" }[sess.status];
   badge("phaseBadge", { running: "查询中", paused: "已暂停", done: "已出榜", error: "错误" }[sess.status], statusCls);
+  $("roundNo").textContent = "#" + sess.round;
   const stageCls = sess.phase === "finalizing" ? "b-final" : sess.phase === "done" ? "b-done" : "b-scan";
   const stageText = { scanning: "分页扫描", finalizing: "点查补齐", done: "完成", error: "失败" }[sess.phase];
   badge("stageBadge", stageText, stageCls);
@@ -242,12 +267,33 @@ async function refresh() {
 $("btnStart").addEventListener("click", async () => {
   const k = parseInt($("k").value, 10);
   if (!Number.isInteger(k) || k <= 0) { toast("K 必须是正整数"); return; }
-  try { render(await api("/api/start", { k })); toast("新一轮查询已开始（版本已按当前选择锁定）"); }
-  catch (e) { toast(e.message); }
+  try {
+    const r = await api("/api/start", { k });
+    render(r);
+    toast(r.note || "新一轮查询已开始（版本已按当前选择锁定）");
+  } catch (e) { toast(e.message); }
 });
-$("btnPause").addEventListener("click", async () => render(await api("/api/pause")));
-$("btnResume").addEventListener("click", async () => render(await api("/api/resume")));
-$("btnStep").addEventListener("click", async () => render(await api("/api/step")));
+
+// 暂停 / 继续 / 单步：只对点击时页面显示的那一轮生效；
+// 轮次已换时服务器返回 409 + 最新状态，页面提示并刷新到最新一轮。
+async function control(path) {
+  if (displayRound === null) { toast("当前没有查询轮次，请先开查"); return; }
+  try {
+    const r = await api(path, { round: displayRound });
+    render(r);
+    if (r.note) toast(r.note);
+  } catch (e) {
+    if (e.payload && "session" in e.payload) {
+      render(e.payload);
+      toast(e.message + "（页面已刷新到最新一轮）");
+    } else {
+      toast(e.message);
+    }
+  }
+}
+$("btnPause").addEventListener("click", () => control("/api/pause"));
+$("btnResume").addEventListener("click", () => control("/api/resume"));
+$("btnStep").addEventListener("click", () => control("/api/step"));
 
 loadMeta().then(refresh);
 setInterval(refresh, 1000);

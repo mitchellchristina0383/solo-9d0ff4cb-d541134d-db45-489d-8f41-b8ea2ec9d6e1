@@ -1,5 +1,8 @@
-"""引擎层单元测试：提前定榜、缺项按 0、同分排序、版本锁定、读失败报错。"""
+"""引擎层单元测试：提前定榜、缺项按 0、同分排序、版本锁定、读失败报错、
+暂停/取代与慢分片读取的并发语义。"""
 
+import threading
+import time
 import unittest
 
 from app.engine import Shard, ShardReadError, TopKSession
@@ -177,6 +180,118 @@ class EngineTests(unittest.TestCase):
             a.point_lookup("nope", "x")
         # 点查缺项返回 0，不抛错
         self.assertEqual(a.point_lookup("v1", "ghost"), 0)
+
+
+class GatedShard(Shard):
+    """可读关卡的分片：scan_page 进入后置 entered，等 release 放行才返回。"""
+
+    def __init__(self, shard_id, versions, page_size=2):
+        super().__init__(shard_id, f"机房{shard_id}", versions, page_size)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def scan_page(self, version, page):
+        self.entered.set()
+        self.release.wait(5)
+        return super().scan_page(version, page)
+
+
+class ConcurrencyTests(unittest.TestCase):
+    """暂停 / 取代 / 慢读交错：已发出的读取可完成，生效后不再发新读。"""
+
+    def two_shard_session(self, k=1, a=None, b=None):
+        a = a or make_shard("A", {"v1": [
+            {"service": "x", "bytes": 9},
+            {"service": "y", "bytes": 8},
+        ]})
+        b = b or make_shard("B", {"v1": [
+            {"service": "x", "bytes": 1},
+            {"service": "z", "bytes": 7},
+        ]})
+        return TopKSession(k, [a, b], {"A": "v1", "B": "v1"}, round_id=7)
+
+    def test_pause_waits_for_inflight_read_then_blocks_new_reads(self):
+        """暂停要等已发出的读取完成；暂停生效后实读行数不再增加。"""
+        gated = GatedShard("A", {"v1": [
+            {"service": "x", "bytes": 9},
+            {"service": "y", "bytes": 8},
+        ]})
+        session = self.two_shard_session(a=gated)
+
+        stepper = threading.Thread(target=session.auto_step)
+        stepper.start()
+        self.assertTrue(gated.entered.wait(2))  # 在途读取已开始（卡在分片侧）
+
+        pause_done = threading.Event()
+
+        def do_pause():
+            session.pause()
+            pause_done.set()
+
+        pauser = threading.Thread(target=do_pause)
+        pauser.start()
+        # 在途读取未完成前，暂停不能返回（已发出的读取先完成）
+        self.assertFalse(pause_done.wait(0.3))
+        gated.release.set()
+        stepper.join(2)
+        pauser.join(2)
+        self.assertTrue(pause_done.is_set())
+        self.assertEqual(session.status, "paused")
+        rows_at_pause = dict(session.rows_read)
+        self.assertEqual(rows_at_pause["A"], 2)  # 在途那页已计入
+
+        # 暂停生效后：自动推进不再发出任何新读取
+        self.assertFalse(session.auto_step())
+        self.assertEqual(dict(session.rows_read), rows_at_pause)
+        self.assertEqual(session.rows_read["B"], 0)
+
+        # 暂停中单步：一次调用恰好推进一步
+        self.assertTrue(session.step_if_paused())
+        self.assertEqual(session.rows_read["B"], 2)
+        # 单步后仍是暂停，自动推进依旧不动
+        self.assertFalse(session.auto_step())
+        self.assertEqual(session.status, "paused")
+
+    def test_pause_resume_status_guards(self):
+        session = self.two_shard_session()
+        self.assertFalse(session.resume())  # 未暂停，无法继续
+        self.assertTrue(session.pause())
+        self.assertFalse(session.pause())  # 重复暂停为空操作
+        self.assertEqual(session.status, "paused")
+        self.assertTrue(session.resume())
+        self.assertEqual(session.status, "running")
+        # 恢复后自动推进可用
+        self.assertTrue(session.auto_step())
+
+    def test_cancel_stops_auto_step_without_touching_state(self):
+        """被新一轮取代后：在途读取可完成，之后推进线程空转退出。"""
+        session = self.two_shard_session()
+        session.cancel()
+        self.assertFalse(session.auto_step())
+        self.assertEqual(session.turn, 0)
+        self.assertEqual(session.rows_read, {"A": 0, "B": 0})
+        # 旧轮对象本身仍可被查快照（迟到结果只落在旧轮上）
+        snap = session.snapshot()
+        self.assertEqual(snap["round"], 7)
+        self.assertEqual(snap["status"], "running")
+
+    def test_latency_version_delays_reads(self):
+        """可控延迟样例：声明 latency_ms 的版本每次读取都会变慢。"""
+        slow = make_shard("A", {"vslow": {
+            "latency_ms": 150,
+            "rows": [{"service": "x", "bytes": 1}],
+        }})
+        t0 = time.monotonic()
+        self.assertEqual(slow.scan_page("vslow", 0), [("x", 1)])
+        self.assertGreaterEqual(time.monotonic() - t0, 0.12)
+        t0 = time.monotonic()
+        self.assertEqual(slow.point_lookup("vslow", "x"), 1)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.12)
+        # 传统列表形式版本无延迟
+        fast = make_shard("B", {"v1": [{"service": "y", "bytes": 1}]})
+        t0 = time.monotonic()
+        fast.scan_page("v1", 0)
+        self.assertLess(time.monotonic() - t0, 0.1)
 
 
 if __name__ == "__main__":

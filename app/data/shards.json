@@ -17,6 +17,15 @@
           {"service": "s4", "bytes": 30},
           {"service": "s3", "bytes": 20}
         ],
+        "vslow": {
+          "latency_ms": 2000,
+          "rows": [
+            {"service": "s1", "bytes": 100},
+            {"service": "s2", "bytes": 80},
+            {"service": "s3", "bytes": 30},
+            {"service": "s4", "bytes": 5}
+          ]
+        },
         "vfail": {"error": "模拟分片 A 读取失败（vfail 版本）"}
       }
     },
@@ -37,6 +46,16 @@
           {"service": "s5", "bytes": 1},
           {"service": "s6", "bytes": 1}
         ],
+        "vslow": {
+          "latency_ms": 2000,
+          "rows": [
+            {"service": "s2", "bytes": 50},
+            {"service": "s4", "bytes": 2},
+            {"service": "s1", "bytes": 2},
+            {"service": "s5", "bytes": 1},
+            {"service": "s6", "bytes": 1}
+          ]
+        },
         "vfail": {"error": "模拟分片 B 读取失败（vfail 版本）"}
       }
     }

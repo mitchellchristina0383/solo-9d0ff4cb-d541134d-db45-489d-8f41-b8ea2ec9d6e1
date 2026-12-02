@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -20,7 +21,25 @@ STATIC_DIR = BASE_DIR / "static"
 STEP_INTERVAL_SECONDS = 0.8
 
 
+class NoSessionError(RuntimeError):
+    """当前没有任何查询轮次。"""
+
+
+class RoundMismatchError(RuntimeError):
+    """页面显示的轮次与服务器当前轮次不一致。"""
+
+
 class AppState:
+    """全局状态：当前轮次引用 + 下一轮版本选择。
+
+    并发约定：
+    * ``self.lock`` 只保护「当前 session 引用 / round_seq / 版本选择」，
+      持锁期间绝不等待会话锁，因此旧轮的慢读不会卡住开新轮、轮询或换版；
+    * 每轮查询有专属推进线程，会话内部状态由 TopKSession 自带锁保护；
+    * 暂停/继续/单步先按轮次号找到会话，再在会话锁上原子地完成
+      「检查状态 + 改状态/推进一步」。
+    """
+
     def __init__(self) -> None:
         payload = json.loads(DATA_FILE.read_text(encoding="utf-8"))
         self.minute = payload["minute"]
@@ -39,14 +58,15 @@ class AppState:
             s.shard_id: s.versions[0] for s in self.shards
         }
         self.session: Optional[TopKSession] = None
-        # 用可重入锁：请求方法在持有 app 锁时可能需要读取 session 快照
+        self.round_seq = 0
+        # 进程启动标识：前端据此识别服务器重启，重置轮次守卫
+        self.boot_id = uuid.uuid4().hex[:8]
         self.lock = threading.RLock()
-        self._stop = threading.Event()
-        self.worker = threading.Thread(target=self._pump, daemon=True)
-        self.worker.start()
 
     # ------------------------------------------------------------------ #
     def meta(self) -> dict:
+        with self.lock:
+            selected = dict(self.selected_versions)
         return {
             "minute": self.minute,
             "page_size": self.page_size,
@@ -55,47 +75,96 @@ class AppState:
                     "id": s.shard_id,
                     "label": s.label,
                     "versions": s.versions,
-                    "selected": self.selected_versions[s.shard_id],
+                    "selected": selected[s.shard_id],
                 }
                 for s in self.shards
             ],
         }
 
-    def start(self, k: int) -> dict:
-        with self.lock:
-            versions = dict(self.selected_versions)
-            self.session = TopKSession(k=k, shards=list(self.shards), versions=versions)
-            return self._state_locked()
-
+    # ------------------------------------------------------------------ #
+    # 状态快照
+    # ------------------------------------------------------------------ #
     def state(self) -> dict:
         with self.lock:
-            return self._state_locked()
-
-    def _state_locked(self) -> dict:
+            session = self.session
+            selected = dict(self.selected_versions)
+        # 快照在 app 锁外生成：慢分片的在途读取最多拖慢本次轮询响应，
+        # 不会阻塞开新轮、暂停等其他请求（每个请求各有自己的线程）。
         return {
-            "selected_versions": dict(self.selected_versions),
-            "session": self.session.snapshot() if self.session else None,
+            "boot_id": self.boot_id,
+            "selected_versions": selected,
+            "session": session.snapshot() if session else None,
         }
 
-    def pause(self) -> dict:
+    # ------------------------------------------------------------------ #
+    # 开新轮
+    # ------------------------------------------------------------------ #
+    def start(self, k: int) -> dict:
         with self.lock:
-            if self.session and self.session.status == "running":
-                self.session.status = "paused"
-                self.session.logs.append("已暂停（可换版，下一轮生效；本轮仍用开查版本）")
-            return self._state_locked()
+            old = self.session
+            if old is not None:
+                # 旧轮在途的读取允许完成，但结果只落在旧轮对象上，
+                # 不会盖掉新轮；旧轮推进线程随后自行退出。
+                old.cancel()
+            self.round_seq += 1
+            session = self.session = TopKSession(
+                k=k,
+                shards=list(self.shards),
+                versions=dict(self.selected_versions),
+                round_id=self.round_seq,
+            )
+        # 每轮专属推进线程：旧轮的慢读占用的只是它自己的线程
+        threading.Thread(target=self._pump, args=(session,), daemon=True).start()
+        note = "第 %d 轮已开查（锁定版本 %s）" % (
+            session.round_id,
+            ", ".join(f"{sid}={v}" for sid, v in session.versions.items()),
+        )
+        return {**self.state(), "note": note}
 
-    def resume(self) -> dict:
-        with self.lock:
-            if self.session and self.session.status == "paused":
-                self.session.status = "running"
-                self.session.logs.append("继续查询（沿用开查时锁定的版本）")
-            return self._state_locked()
+    def _pump(self, session: TopKSession) -> None:
+        # 只驱动自己这一轮；被取代或结束后退出
+        while not session.cancelled.wait(STEP_INTERVAL_SECONDS):
+            session.auto_step()
+            if session.status in ("done", "error"):
+                return
 
-    def step_once(self) -> dict:
+    # ------------------------------------------------------------------ #
+    # 暂停 / 继续 / 单步（只对指定轮次生效）
+    # ------------------------------------------------------------------ #
+    def _require_round(self, round_id: int) -> TopKSession:
         with self.lock:
-            if self.session and self.session.status == "paused":
-                self.session.step()
-            return self._state_locked()
+            session = self.session
+        if session is None:
+            raise NoSessionError("当前没有查询轮次，请先开查")
+        if session.round_id != round_id:
+            raise RoundMismatchError(
+                f"页面显示的是第 {round_id} 轮，服务器当前是第 "
+                f"{session.round_id} 轮，请刷新后再操作"
+            )
+        return session
+
+    def pause(self, round_id: int) -> dict:
+        session = self._require_round(round_id)
+        # 不持 app 锁等待在途读取：开新轮与轮询不被慢读卡住
+        changed = session.pause()
+        note = (
+            "已暂停：在途读取已完成，之后不再读新数据"
+            if changed
+            else "本轮不在查询中，无需暂停"
+        )
+        return {**self.state(), "note": note}
+
+    def resume(self, round_id: int) -> dict:
+        session = self._require_round(round_id)
+        changed = session.resume()
+        note = "已继续自动读取" if changed else "本轮不在暂停中，无法继续"
+        return {**self.state(), "note": note}
+
+    def step_once(self, round_id: int) -> dict:
+        session = self._require_round(round_id)
+        changed = session.step_if_paused()
+        note = "单步推进了一步" if changed else "仅暂停中可单步"
+        return {**self.state(), "note": note}
 
     def select_version(self, shard_id: str, version: str) -> dict:
         with self.lock:
@@ -103,25 +172,21 @@ class AppState:
             if shard is None or version not in shard.versions:
                 raise KeyError(f"非法分片/版本：{shard_id}/{version}")
             self.selected_versions[shard_id] = version
-            note = "当前轮正在运行，换版下一轮生效"
-            if self.session and self.session.status in ("done", "error"):
-                note = "本轮已结束，下一轮开查即用新版"
-            elif self.session and self.session.status == "paused":
-                note = "已暂停：本轮沿用开查版本，下一轮读新版"
-            return {**self._state_locked(), "note": note}
+            session = self.session
+        status = session.status if session else None
+        note = "当前轮正在运行，换版下一轮生效"
+        if status in ("done", "error"):
+            note = "本轮已结束，下一轮开查即用新版"
+        elif status == "paused":
+            note = "已暂停：本轮沿用开查版本，下一轮读新版"
+        return {**self.state(), "note": note}
 
     # ------------------------------------------------------------------ #
-    def _pump(self) -> None:
-        while not self._stop.wait(STEP_INTERVAL_SECONDS):
-            # app 锁只用于取 session 引用；step 内部自带 session 锁，
-            # 不能在持有 app 锁时执行（否则与请求线程形成锁顺序反转）。
-            with self.lock:
-                session = self.session
-            if session is not None and session.status == "running":
-                session.step()
-
     def shutdown(self) -> None:
-        self._stop.set()
+        with self.lock:
+            session = self.session
+        if session is not None:
+            session.cancel()
 
 
 APP = AppState()
@@ -194,6 +259,25 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # pragma: no cover - 兜底
             self._send_json({"error": f"服务器内部错误: {exc}"}, status=500)
 
+    def _control(self, path: str, data: dict) -> None:
+        """暂停/继续/单步：必须携带页面当前显示的轮次号。"""
+        round_id = data.get("round")
+        if not isinstance(round_id, int) or isinstance(round_id, bool):
+            self._send_json(
+                {"error": "请求必须携带整数 round（页面当前显示的轮次）"}, status=400
+            )
+            return
+        func = {
+            "/api/pause": APP.pause,
+            "/api/resume": APP.resume,
+            "/api/step": APP.step_once,
+        }[path]
+        try:
+            self._send_json(func(round_id))
+        except (NoSessionError, RoundMismatchError) as exc:
+            # 附上当前最新状态，页面收到后可直接刷新到最新一轮
+            self._send_json({**APP.state(), "error": str(exc)}, status=409)
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
@@ -204,12 +288,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"error": "K 必须是正整数"}, status=400)
                     return
                 self._send_json(APP.start(k))
-            elif path == "/api/pause":
-                self._send_json(APP.pause())
-            elif path == "/api/resume":
-                self._send_json(APP.resume())
-            elif path == "/api/step":
-                self._send_json(APP.step_once())
+            elif path in ("/api/pause", "/api/resume", "/api/step"):
+                self._control(path, data)
             elif path == "/api/version":
                 shard_id = data.get("shard_id")
                 version = data.get("version")

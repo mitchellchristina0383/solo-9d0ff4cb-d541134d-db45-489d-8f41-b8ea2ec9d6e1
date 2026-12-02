@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -38,10 +39,18 @@ class Shard:
         # 每个版本一份（服务 -> 字节）索引，点查用；数据在加载时已按字节降序
         self._index: Dict[str, Dict[str, int]] = {}
         self._ordered: Dict[str, List[Tuple[str, int]]] = {}
+        # 版本可声明模拟读取延迟（秒），用于演示慢分片
+        self._latency: Dict[str, float] = {}
         for version, payload in versions.items():
             if isinstance(payload, dict) and "error" in payload:
                 continue  # 故障版本：任何读取都会抛错
-            rows = [(row["service"], int(row["bytes"])) for row in payload]
+            if isinstance(payload, dict):
+                rows_payload = payload.get("rows", [])
+                self._latency[version] = float(payload.get("latency_ms", 0)) / 1000.0
+            else:
+                rows_payload = payload
+                self._latency[version] = 0.0
+            rows = [(row["service"], int(row["bytes"])) for row in rows_payload]
             self._ordered[version] = rows
             self._index[version] = {service: value for service, value in rows}
 
@@ -58,17 +67,25 @@ class Shard:
         if isinstance(payload, dict) and "error" in payload:
             raise ShardReadError(str(payload["error"]))
 
+    def _simulate_latency(self, version: str) -> None:
+        """模拟分片端的读取延迟（可控延迟样例用）。"""
+        delay = self._latency.get(version, 0.0)
+        if delay > 0:
+            time.sleep(delay)
+
     def scan_page(self, version: str, page: int) -> List[Tuple[str, int]]:
         """按字节降序取第 page 页（page 从 0 开始），越界返回空列表。"""
         self._check_version(version)
         if page < 0:
             raise ShardReadError(f"分片 {self.shard_id} 页号非法: {page}")
+        self._simulate_latency(version)
         start = page * self.page_size
         return self._ordered[version][start : start + self.page_size]
 
     def point_lookup(self, version: str, service: str) -> int:
         """按服务名点查；该分片无此服务时按缺失处理，返回 0。"""
         self._check_version(version)
+        self._simulate_latency(version)
         return self._index[version].get(service, 0)
 
 
@@ -93,6 +110,7 @@ class TopKSession:
     k: int
     shards: List[Shard]
     versions: Dict[str, str]  # shard_id -> 本轮开查时锁定的版本
+    round_id: int = 0  # 轮次号：暂停/继续/单步只认页面显示的那一轮
     candidates: Dict[str, Candidate] = field(default_factory=dict)
     # 每个分片已经读到的最大字节值（下一页之前的阈值上界）
     last_read: Dict[str, int] = field(init=False)
@@ -111,6 +129,8 @@ class TopKSession:
     topk: List[Tuple[str, int, Dict[str, int]]] = field(default_factory=list)
     logs: List[str] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    # 被新一轮取代时置位：在途读取允许完成，推进线程随后退出
+    cancelled: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self) -> None:
         ids = [s.shard_id for s in self.shards]
@@ -123,8 +143,12 @@ class TopKSession:
         self.looked_up = {sid: set() for sid in ids}
         self.zero_lookups = {sid: set() for sid in ids}
         self.logs.append(
-            "开查：K=%d，锁定版本 %s"
-            % (self.k, ", ".join(f"{sid}={v}" for sid, v in self.versions.items()))
+            "第 %d 轮开查：K=%d，锁定版本 %s"
+            % (
+                self.round_id,
+                self.k,
+                ", ".join(f"{sid}={v}" for sid, v in self.versions.items()),
+            )
         )
 
     # ------------------------------------------------------------------ #
@@ -141,6 +165,7 @@ class TopKSession:
                 for sid in self.last_read
             )
             return {
+                "round": self.round_id,
                 "k": self.k,
                 "phase": self.phase,
                 "status": self.status,
@@ -187,22 +212,81 @@ class TopKSession:
     # 推进
     # ------------------------------------------------------------------ #
     def step(self) -> dict:
-        """执行一个最小动作并返回该动作的日志条目；已结束则空转。"""
+        """手动执行一个最小动作并返回该动作的日志条目；已结束则空转。
+
+        这是底层原语（测试、引擎内直接用）；网页单步请走 step_if_paused()。
+        """
         with self._lock:
-            if self.status in ("done", "error"):
-                return {"turn": self.turn, "log": self.logs[-1] if self.logs else ""}
-            try:
-                if self.phase == "scanning":
-                    entry = self._scan_step()
-                else:
-                    entry = self._finalize_step()
-            except ShardReadError as exc:
-                self.status = "error"
-                self.phase = "error"
-                self.error = str(exc)
-                entry = f"读取失败，本轮报错终止：{exc}"
-                self.logs.append(entry)
-            return {"turn": self.turn, "log": entry}
+            return self._step_locked()
+
+    def _step_locked(self) -> dict:
+        if self.status in ("done", "error"):
+            return {"turn": self.turn, "log": self.logs[-1] if self.logs else ""}
+        try:
+            if self.phase == "scanning":
+                entry = self._scan_step()
+            else:
+                entry = self._finalize_step()
+        except ShardReadError as exc:
+            self.status = "error"
+            self.phase = "error"
+            self.error = str(exc)
+            entry = f"读取失败，本轮报错终止：{exc}"
+            self.logs.append(entry)
+        return {"turn": self.turn, "log": entry}
+
+    def auto_step(self) -> bool:
+        """后台推进线程专用：仅当本轮运行中且未被取代时推进一步。
+
+        「检查状态」与「发出读取」在同一会话锁临界区内完成：
+        暂停/取代生效之后，绝不会再向分片发出新读取。
+        """
+        with self._lock:
+            if self.status != "running" or self.cancelled.is_set():
+                return False
+            self._step_locked()
+            return True
+
+    def step_if_paused(self) -> bool:
+        """暂停中的单步：检查状态与推进一步是原子的，一次调用只进一步。"""
+        with self._lock:
+            if self.status != "paused":
+                return False
+            self._step_locked()
+            return True
+
+    # ------------------------------------------------------------------ #
+    # 暂停 / 继续 / 取代
+    # ------------------------------------------------------------------ #
+    def pause(self) -> bool:
+        """暂停自动推进。
+
+        若此刻有在途读取（正持有会话锁），本调用会等它完成后再置暂停：
+        已发出的读取允许完成，但暂停生效后不会再发出任何新读取，
+        实读行数也就不会再涨。
+        """
+        with self._lock:
+            if self.status != "running":
+                return False
+            self.status = "paused"
+            self.logs.append("已暂停：在途读取已完成，自动推进停止（可单步或继续）")
+            return True
+
+    def resume(self) -> bool:
+        """从暂停恢复自动推进，仍沿用开查时锁定的版本。"""
+        with self._lock:
+            if self.status != "paused":
+                return False
+            self.status = "running"
+            self.logs.append("继续查询（沿用开查时锁定的版本）")
+            return True
+
+    def cancel(self) -> None:
+        """被新一轮取代：在途读取允许完成，推进线程随后退出。
+
+        故意不取会话锁——开新轮绝不能被旧轮的慢读卡住。
+        """
+        self.cancelled.set()
 
     def _scan_step(self) -> str:
         shard = self.shards[self.turn % len(self.shards)]
